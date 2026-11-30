@@ -275,7 +275,7 @@ class ProfitsBot:
         refresh ditolak. (Self-healing trade session — sebelumnya cuma cek
         ADA/TIDAK, token basi -> SEMUA /portfolio/* & order 401 UNAUTHORIZED.)"""
         s = pc._trade_session
-        if not s:
+        if not s or not s.get("accessToken"):
             self.trade_login()
             s = pc._trade_session
             if not s:
@@ -294,6 +294,7 @@ class ProfitsBot:
                         _trade_ts["t"] = time.time()
                         self.log("trade token refreshed")
                         return tok.get("accessToken")
+                    self.log("trade refresh tanpa token:", json.dumps(r, ensure_ascii=False)[:160])
                 except Exception as e:
                     self.log("trade refresh gagal:", e)
             # refresh kosong/ditolak -> re-login penuh
@@ -555,21 +556,39 @@ class ProfitsBot:
             self._last_price[code] = d
         return d
 
-    def get_balance(self):
+    def _pf(self, path, method="GET"):
+        """GET /portfolio/* dengan trade token; 401 -> re-login PIN + retry 1x.
+
+        Penting: tanpa ini 401 pada /portfolio/stock membuat bot melihat
+        "0 posisi" padahal ada holding -> risiko BUY dobel.
+        """
         self.ensure_trade_token()
-        return pc._req("GET", "/portfolio/balance", token=pc._trade_session.get("accessToken") if pc._trade_session else None)
+        tok = (pc._trade_session or {}).get("accessToken")
+        if not tok:
+            self.log(f"[401] {path}: trade token kosong (cek PROFITS_PIN)")
+            return {"status": 401, "message": "NO_TRADE_TOKEN", "data": None}
+        r = pc._req(method, path, token=tok)
+        if isinstance(r, dict) and r.get("status") == 401:
+            self.log(f"[401] {path} — re-login trade (PIN) & retry 1x")
+            self.trade_login()
+            tok = (pc._trade_session or {}).get("accessToken")
+            if tok:
+                r = pc._req(method, path, token=tok)
+            if isinstance(r, dict) and r.get("status") == 401:
+                self.log(f"[401] {path} TETAP 401 setelah re-login — data TIDAK valid")
+        return r
+
+    def get_balance(self):
+        return self._pf("/portfolio/balance")
 
     def get_stocks(self):
-        self.ensure_trade_token()
-        return pc._req("GET", "/portfolio/stock", token=pc._trade_session.get("accessToken") if pc._trade_session else None)
+        return self._pf("/portfolio/stock")
 
     def get_orders(self):
-        self.ensure_trade_token()
-        return pc._req("GET", "/portfolio/order", token=pc._trade_session.get("accessToken") if pc._trade_session else None)
+        return self._pf("/portfolio/order")
 
     def get_orders_done(self):
-        self.ensure_trade_token()
-        return pc._req("GET", "/portfolio/order/done", token=pc._trade_session.get("accessToken") if pc._trade_session else None)
+        return self._pf("/portfolio/order/done")
 
     # ---- order ----
     def place_order(self, code, qty_lot, is_buy, price=None, order_type="limit", gtc=False, split=0):
@@ -608,9 +627,22 @@ class ProfitsBot:
             self.log("[DRY-RUN] ORDER PLAN:", json.dumps(plan, ensure_ascii=False))
             return plan
         self.ensure_trade_token()
+        tok = (pc._trade_session or {}).get("accessToken")
+        if not tok:
+            self.log("[LIVE] order GAGAL — trade token (PIN) tidak ada; cek PROFITS_PIN / log trade login")
+            return None
         req = pc._req("POST", "/portfolio/order", payload,
-                      token=pc._trade_session.get("accessToken"),
+                      token=tok,
                       extra={"X-APP-FORM": "ro"})
+        # 401 = trade token basi/ditolak -> re-login PIN sekali, lalu retry 1x
+        if isinstance(req, dict) and req.get("status") == 401:
+            self.log("[LIVE] order 401 — re-login trade (PIN) & retry 1x")
+            self.trade_login()
+            tok = (pc._trade_session or {}).get("accessToken")
+            if tok:
+                req = pc._req("POST", "/portfolio/order", payload,
+                              token=tok,
+                              extra={"X-APP-FORM": "ro"})
         self.log("[LIVE] order:", json.dumps(req, ensure_ascii=False)[:300])
         if req and req.get("data"):  # sukses -> {data: <orderUUID>}
             plan["order_id"] = req["data"]
