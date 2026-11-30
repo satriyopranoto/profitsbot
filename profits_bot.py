@@ -207,8 +207,13 @@ class ProfitsBot:
         pc.load_env()
         u = os.environ.get("PROFITS_USERNAME")
         p = os.environ.get("PROFITS_PASSWORD")
-        r = pc.login(u, p)
+        r = pc.login_with_otp(u, p, log=self.log)
         if not pc._session:
+            nd = (r.get("data") or {}).get("newDevice") or {}
+            if nd:
+                raise RuntimeError(
+                    f"login butuh OTP email ({nd.get('emailHint') or '?'}). "
+                    f"Ketik OTP di jendela bot, atau set PROFITS_OTP=<kode> lalu restart.")
             raise RuntimeError(f"login gagal: {r}")
         _tok_ts["t"] = time.time()  # token fresh — jangan langsung refresh
         self.log("login OK — user", (r.get("data") or {}).get("user", {}).get("name", "?"))

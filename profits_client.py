@@ -63,6 +63,50 @@ def crypto_js_decrypt(cipher_b64, passphrase):
 _session = None  # {accessToken, refreshToken, accessExpired}
 _trade_session = None  # {accessToken, refreshToken, ...} dari /identity/trade/login (PIN)
 
+# ── Device trust (MFA, app >= 1.6.0 / 27-Nov-2026) ───────────────────────────
+# Login baru mengirim `deviceKey` (device id yang pernah di-trust). Device baru:
+# server balas data.newDevice {key, otpExpire, emailHint, trusted:false} TANPA token;
+# OTP dikirim ke email -> POST /identity/otp/validate-device {deviceKey,username,otp,trust}
+# -> setelah trust, login ulang dgn deviceKey yang sama TIDAK minta OTP lagi.
+DEVICE_STORE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".device_keys.json")
+APP_VERSION = "1.6.0"
+APP_BUILD = "c4342fe.2026-11-27"
+
+
+def _load_device_keys():
+    try:
+        with open(DEVICE_STORE, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def _save_device_key(username, key):
+    d = _load_device_keys()
+    d[str(username).strip().lower()] = key
+    try:
+        with open(DEVICE_STORE, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=2)
+    except Exception:
+        pass
+
+
+def _device_key(username):
+    return _load_device_keys().get(str(username).strip().lower(), "")
+
+
+def _app_extra():
+    """Mirror E2() bundle: os/model/platform/appVersion/buildRev/next."""
+    import platform as _pf
+    return {
+        "os": _pf.system() or "Windows",
+        "model": "Edge",
+        "platform": "DESKTOP",
+        "appVersion": APP_VERSION,
+        "buildRev": APP_BUILD,
+        "next": True,
+    }
+
 
 def load_env(path=".env"):
     """Parse .env sederhana -> os.environ (tanpa dependensi).
@@ -121,21 +165,142 @@ def _req(method, path, payload=None, token=None, app_header=False, extra=None):
         return {"success": False, "message": str(e)}
 
 
-def login(username, password):
-    """POST /identity/login -> simpan token session.
+_pending_device = None  # newDevice dari login terakhir (butuh OTP)
 
-    Password DIENKRIPSI dulu: CryptoJS.AES.encrypt(password, PASS_KEY)
-    (persis app — bundle vA()). Username polos.
+
+def login(username, password, device_key=None):
+    """POST /identity/login.
+
+    MFA (app 1.6.0+): kirim `deviceKey` device yang sudah di-trust. Device baru
+    -> server balas `data.newDevice` (key/otpExpire/emailHint/trusted) TANPA token.
+    Pakai `login_with_otp()` untuk menyelesaikan OTP + trust otomatis.
     """
-    global _session
+    global _session, _pending_device
+    _session = None
+    _pending_device = None
     enc = crypto_js_encrypt(password, PASS_KEY)
-    r = _req("POST", "/identity/login", {"username": username, "password": enc})
-    # struktur: {"data": {"user":..., "token": {accessToken, refreshToken, accessExpired}}}
-    tok = (r.get("data") or {}).get("token") or r.get("token")
-    if not tok:
+    dk = _device_key(username) if device_key is None else device_key
+    r = _req("POST", "/identity/login", {
+        "username": username,
+        "password": enc,
+        "deviceKey": dk,
+        "extra": _app_extra(),
+        "isDesktop": True,
+    })
+    d = r.get("data") or {}
+    nd = d.get("newDevice")
+    if nd:
+        _pending_device = nd
+        # Kasus app: trusted=true tapi token belum keluar -> login ulang sekali.
+        if nd.get("trusted"):
+            r2 = _req("POST", "/identity/login", {
+                "username": username, "password": enc,
+                "deviceKey": nd.get("key") or dk,
+                "extra": _app_extra(), "isDesktop": True,
+            })
+            d2 = r2.get("data") or {}
+            tok2 = d2.get("token") or {}
+            if tok2.get("accessToken"):
+                _session = tok2
+                return r2
         return r
-    _session = tok
+    tok = d.get("token") or r.get("token")
+    if isinstance(tok, dict) and tok.get("accessToken"):
+        _session = tok
     return r
+
+
+def validate_device(username, device_key, otp, trust=True):
+    """POST /identity/otp/validate-device {deviceKey, username, otp, trust}."""
+    return _req("POST", "/identity/otp/validate-device", {
+        "deviceKey": device_key,
+        "username": username,
+        "otp": str(otp),
+        "trust": bool(trust),
+    })
+
+
+def resend_device_otp(username, device_key):
+    """POST /identity/otp/resend-device {deviceKey, username}."""
+    return _req("POST", "/identity/otp/resend-device", {
+        "deviceKey": device_key,
+        "username": username,
+    })
+
+
+def _api_ok(r):
+    """API ini TIDAK selalu mengirim field `success` (SPA menambahkannya di client).
+
+    Sukses = tidak ada `errors`, `message` kosong (atau `success: true`).
+    Gagal contoh: {"errors":null,"message":"Invalid otp","data":null}
+    """
+    if not isinstance(r, dict):
+        return False
+    if r.get("success") is True:
+        return True
+    if r.get("errors"):
+        return False
+    return not (r.get("message") or "").strip()
+
+
+def login_with_otp(username, password, otp=None, trust=True, prompt=None,
+                   max_attempts=3, log=print):
+    """Login + tangani MFA email OTP; simpan deviceKey setelah trust.
+
+    OTP pertama bisa dari argumen/`PROFITS_OTP`, atau `prompt(hint, expire)` /
+    input() interaktif. Setelah validate sukses + trust, login ulang dengan
+    deviceKey yang sama -> sesi langsung keluar tanpa OTP (device trusted).
+    """
+    r = login(username, password)
+    if _session:
+        return r
+    nd = _pending_device
+    if not nd:
+        return r  # error lain (password salah / lock / rate limit)
+    key = nd.get("key") or _device_key(username)
+    hint = nd.get("emailHint") or "email terdaftar"
+    exp = int(nd.get("otpExpire") or 300)
+    code = (otp or os.environ.get("PROFITS_OTP") or "").strip()
+    if not code:
+        log(f"[MFA] OTP dikirim SEKARANG ({time.strftime('%H:%M:%S')}) ke {hint}; "
+            f"berlaku {exp//60} mnt. Pakai email yang masuk SETELAH waktu itu — "
+            f"kode lama sudah tidak berlaku (tiap login bikin deviceKey baru).")
+    for attempt in range(1, max_attempts + 1):
+        if not code:
+            msg = f"OTP ({hint}) percobaan {attempt}/{max_attempts} — ketik 'r' utk kirim ulang"
+            if prompt is not None:
+                code = (prompt(msg) or "").strip()
+            else:
+                try:
+                    code = input(f"[MFA] {msg}: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    code = ""
+        if code.lower() in ("r", "resend"):
+            rs = resend_device_otp(username, key)
+            log(f"[MFA] kirim ulang OTP ({time.strftime('%H:%M:%S')}): "
+                f"{'OK' if _api_ok(rs) else (rs.get('message') or rs)[:120] if isinstance(rs.get('message') or rs, str) else rs}")
+            code = ""
+            continue
+        if not code:
+            log("[MFA] OTP tidak diberikan — login dibatalkan")
+            return {"success": False, "message": "OTP_REQUIRED",
+                    "data": {"newDevice": nd}}
+        v = validate_device(username, key, code, trust=trust)
+        if _api_ok(v):
+            log("[MFA] OTP diterima — simpan deviceKey & login ulang")
+            _save_device_key(username, key)
+            r2 = login(username, password, device_key=key)
+            if _session:
+                log("[MFA] device trusted — login OK (deviceKey disimpan)")
+                return r2
+            log(f"[MFA] validate OK tapi login belum keluar token: {str(r2)[:200]}")
+            return r2
+        msg = v.get("message") or v.get("errors") or str(v)
+        if isinstance(msg, str) and msg:
+            msg = msg[:140]
+        log(f"[MFA] OTP ditolak: {msg}")
+        code = ""
+    return {"success": False, "message": "OTP_FAILED", "data": {"newDevice": nd}}
 
 
 def get_user_detail():

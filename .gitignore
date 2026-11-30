@@ -7,3 +7,4 @@ package.json
 .hermes-tmp.*
 .venv/
 bot.lock
+.device_keys.json
