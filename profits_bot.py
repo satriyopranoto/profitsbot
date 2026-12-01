@@ -376,8 +376,7 @@ class ProfitsBot:
         flat = (current - avgPrice) * total
         """
         self.ensure_trade_token()
-        r = pc._req("GET", "/portfolio/stock",
-                    token=pc._trade_session.get("accessToken"))
+        r = self._pf("/portfolio/stock")  # _pf: 401 -> re-login PIN + retry 1x
         rows = []
         tot = 0.0
         for x in (r.get("data") or []):
@@ -1749,6 +1748,10 @@ def _main(args):
     bot = ProfitsBot(live=live)
     bot.login()
     bot.trade_login()
+    if not pc._trade_session:      # PIN login gagal sesaat -> coba sekali lagi
+        time.sleep(2)
+        bot.log("trade login kosong saat start — retry")
+        bot.trade_login()
     if MIN_PRICE > 0:
         print(f"[{time.strftime('%H:%M:%S')}] [FILTER] MIN_PRICE={MIN_PRICE} aktif — HANYA beli saham harga >= {MIN_PRICE} (jual/exit bebas filter)")
     if USE_RSI_FILTER:
