@@ -389,15 +389,36 @@ class ProfitsBot:
                          "current": cur, "flat": round(flat)})
         rows.sort(key=lambda z: z["flat"])
         return {"rows": rows, "total_flat": round(tot)}
-    def check_exit(self, tp_pct=0.5, dc_mult=2.8, dc_per=10):
-        """Exit check — TAKE PROFIT pakai SL DONCHIAN (trailing), paritas EA Strong klasik.
+    def tp_dch52_levels(self, code, interval=SCAN_INTERVAL):
+        """(close_bar_terakhir, trig) — Donchian 5,2 TP cepat, SATU fetch.
 
-        SELL jika: floating_pct > tp_pct  AND  close < sl (Donchian).
-        - floating_pct = (current - avg) / avg * 100   (avg dari holding)
-        - sl = SWITCH SL (ac==1?s:r, SL paritas protraderbot) saat PROFITS_SWITCH_SL=1
-          => di regime DOWN sl = band ATAS, exit TP lebih awal; legacy (0) = LLV (min low).
-        Jadi profit > 0,5% BELUM dijual — baru jual kalau close balik tembus
-        SL Donchian (trailing trigger). BUKAN jual langsung di +0,5%!
+        Paritas protraderbot `check_exit`: pembanding TP = **close bar 30m**
+        (`data["c"][-1]`), BUKAN tick/live price. Trigger = lowest(low,5)[2]:
+        bar forming (bar terakhir) dibuang, window 5 bar = shift 3..7.
+        Return (None, None) kalau data kurang / ada None (fail-safe: jangan jual).
+        """
+        ohlc = self.fetch_ohlc(code, interval, "5d")
+        if isinstance(ohlc, dict) or len(ohlc) < 8:
+            return None, None
+        close = float(ohlc[-1].get("c") or 0)
+        win = ohlc[:-1][-7:-2]     # buang bar forming; shift 3..7 (5 bar)
+        if len(win) < 5:
+            return None, None
+        lows = [x.get("l") for x in win]
+        if any(v is None for v in lows):
+            return None, None
+        return close, float(min(lows))
+
+    def check_exit(self, tp_pct=0.5, dc_mult=2.8, dc_per=10):
+        """Exit check — TAKE PROFIT only.
+
+        SELL jika: floating_pct > tp_pct  AND  close_bar < trigger TP.
+        - floating_pct & pembanding = **close bar 30m** (paritas protraderbot
+          `check_exit` yang pakai data["c"][-1]); BUKAN tick live. Sebelumnya
+          pakai live tick -> beda hasil dgn protraderbot di boundary bar
+          (kasus BBCA 02-Des-2026 14:30: protrader SELL, profitsbot HOLD).
+        - trigger TP (default `TP_MODE=dch52`): lowest(low,5)[2] chart TF.
+        - `TP_MODE=switch`: perilaku lama (switch-SL Donchian), tetap pakai tick.
         """
         f = self.flat_positions()
         rows = f["rows"]
@@ -409,27 +430,32 @@ class ProfitsBot:
                              r.get("qty") or 0)
             if qty <= 0 or avg <= 0 or cur <= 0:
                 continue
-            flat_pct = (cur - avg) / avg * 100
-            if flat_pct <= tp_pct:
-                continue  # syarat 1: floating > tp_pct
-            # syarat 2 (AND): close < trigger TP.
-            # TP_MODE=dch52 (DEFAULT 04-Nov-2026): Donchian 5,2 chart TF =
-            #   lowest(low,5)[2] (TP cepat, paritas EA CandleRejection).
-            # TP_MODE=switch: perilaku lama (switch-SL / LLV legacy).
             if TP_MODE == "switch":
+                # legacy: pembanding tetap tick live
+                flat_pct = (cur - avg) / avg * 100
+                if flat_pct <= tp_pct:
+                    continue
                 trig = (self.sl_donchian_switch(r["code"], SCAN_INTERVAL, dc_mult, dc_per)
                         if PROFITS_SWITCH_SL
                         else self.sl_donchian_price(r["code"], SCAN_INTERVAL, dc_mult, dc_per))
                 label = "switch-SL"
+                decide = cur
             else:
-                trig = self.tp_dch52_low(r["code"], SCAN_INTERVAL)
+                close, trig = self.tp_dch52_levels(r["code"], SCAN_INTERVAL)
+                if trig is None or close <= 0:
+                    continue  # data/trigger n/a -> jangan jual (fail-safe)
+                decide = close            # ← paritas protraderbot: close bar 30m
+                flat_pct = (close - avg) / avg * 100
+                if flat_pct <= tp_pct:
+                    continue              # syarat 1: floating > tp_pct
                 label = "dch5.2"
             if trig is None:
-                continue  # trigger n/a -> jangan jual (fail-safe)
-            if cur >= trig:
-                continue  # harga BELUM balik tembus trigger -> HOLD
+                continue
+            if decide >= trig:
+                continue  # bar close BELUM balik tembus trigger -> HOLD
             exits.append({"code": r["code"], "qty_lot": max(int(qty // 100), 1),
-                          "price": cur, "avg": avg, "flat_pct": round(flat_pct, 2),
+                          "price": cur, "close": decide, "avg": avg,
+                          "flat_pct": round(flat_pct, 2),
                           "sl": round(trig), "tp_mode": label})
         exits.sort(key=lambda z: -z["flat_pct"])
         return exits
@@ -1630,7 +1656,7 @@ def run_loop(bot, cycle_minutes=CYCLE_MINUTES, interval=SCAN_INTERVAL,
                                        dc_per=DONCHIAN_PERIOD)
                 if exits:
                     for e in exits:
-                        bot.log(f"EXIT TP {e['code']}: +{e['flat_pct']}% (avg {e['avg']:.0f} -> {e['price']:.0f}, trig {e['sl']} [{e.get('tp_mode','dch5.2')}])")
+                        bot.log(f"EXIT TP {e['code']}: +{e['flat_pct']}% (avg {e['avg']:.0f} -> close {float(e.get('close') or e['price']):.0f}, trig {e['sl']} [{e.get('tp_mode','dch5.2')}])")
                     if auto_execute:
                         plans = bot.execute_exits(exits, live=bot.live)
                         if plans:
