@@ -390,18 +390,19 @@ class ProfitsBot:
         rows.sort(key=lambda z: z["flat"])
         return {"rows": rows, "total_flat": round(tot)}
     def tp_dch52_levels(self, code, interval=SCAN_INTERVAL):
-        """(close_bar_terakhir, trig) — Donchian 5,2 TP cepat, SATU fetch.
+        """(close_bar_tertutup, trig) — Donchian 5,2 TP cepat, SATU fetch.
 
-        Paritas protraderbot `check_exit`: pembanding TP = **close bar 30m**
-        (`data["c"][-1]`), BUKAN tick/live price. Trigger = lowest(low,5)[2]:
-        bar forming (bar terakhir) dibuang, window 5 bar = shift 3..7.
+        Paritas EA/protraderbot: evaluasi di **bar TERTUTUP** — bar forming
+        (elemen terakhir) dibuang; `close` = close bar tutup terakhir, dan
+        trig = lowest(low,5)[2] dari bar tutup (N-6..N-2).
         Return (None, None) kalau data kurang / ada None (fail-safe: jangan jual).
         """
         ohlc = self.fetch_ohlc(code, interval, "5d")
-        if isinstance(ohlc, dict) or len(ohlc) < 8:
+        if isinstance(ohlc, dict) or len(ohlc) < 9:
             return None, None
-        close = float(ohlc[-1].get("c") or 0)
-        win = ohlc[:-1][-7:-2]     # buang bar forming; shift 3..7 (5 bar)
+        bars = ohlc[:-1]           # buang bar forming -> bars[-1] = bar tertutup
+        close = float(bars[-1].get("c") or 0)
+        win = bars[-7:-2]          # lowest(low,5)[2] di bar tertutup
         if len(win) < 5:
             return None, None
         lows = [x.get("l") for x in win]
